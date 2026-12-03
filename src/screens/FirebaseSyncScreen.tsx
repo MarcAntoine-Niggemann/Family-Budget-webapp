@@ -23,7 +23,9 @@ import {
   KeyRound,
   Sun,
   Moon,
-  Monitor
+  Monitor,
+  ExternalLink,
+  X
 } from 'lucide-react';
 import { useBudget } from '../context/BudgetContext';
 import { ShareVaultQrModal } from '../components/ShareVaultQrModal';
@@ -496,6 +498,7 @@ export const FirebaseSyncScreen: React.FC = () => {
     setThemePreference,
     firebaseUser,
     loginWithGoogle,
+    cancelGoogleAuth,
     lockVault,
     logout,
     forgetByobConfig,
@@ -522,6 +525,8 @@ export const FirebaseSyncScreen: React.FC = () => {
   }>({ isOpen: false, member: null });
   const [copiedRules, setCopiedRules] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [isAuthLoading, setIsAuthLoading] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [diagSnapshot, setDiagSnapshot] = useState<AuthDiagnosticsSnapshot>(() => getAuthDiagnosticsSnapshot());
   const [biometricStatus, setBiometricStatus] = useState<BiometricStatus>({
     isSupported: false,
@@ -565,6 +570,20 @@ export const FirebaseSyncScreen: React.FC = () => {
     return subscribeAuthDiagnostics(syncDiag);
   }, []);
 
+  useEffect(() => {
+    if (!isAuthLoading) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const startedAt = diagSnapshot.authStartedAt || Date.now();
+    const updateElapsed = () => {
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    };
+    updateElapsed();
+    const interval = setInterval(updateElapsed, 1000);
+    return () => clearInterval(interval);
+  }, [isAuthLoading, diagSnapshot.authStartedAt]);
+
   const getAccountTypeLabel = (type: AccountType) => {
     switch (type) {
       case 'CHECKING':
@@ -597,16 +616,27 @@ export const FirebaseSyncScreen: React.FC = () => {
     setTimeout(() => setCopiedRules(false), 2000);
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (method: 'auto' | 'popup' | 'redirect' = 'auto') => {
     setAuthError(null);
+    setIsAuthLoading(true);
     try {
-      const res = await loginWithGoogle();
+      const res = await loginWithGoogle({ method });
+      if (res.cancelled) {
+        return;
+      }
       if (!res.success && res.error) {
         setAuthError(res.error);
       }
     } catch (err: any) {
       setAuthError(err?.message || (isFr ? 'Erreur lors de la connexion Google / Firestore.' : 'Google / Firestore sign-in error.'));
+    } finally {
+      setIsAuthLoading(false);
     }
+  };
+
+  const handleCancelGoogleSignIn = () => {
+    cancelGoogleAuth();
+    setIsAuthLoading(false);
   };
 
   const handleEnrollFingerprint = async () => {
@@ -1000,19 +1030,53 @@ export const FirebaseSyncScreen: React.FC = () => {
             {isFirestoreMode && isByobConfigured ? (
               <>
                 {!isActuallyAuthenticated && (
-                  <button
-                    type="button"
-                    onClick={handleGoogleSignIn}
-                    className="flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 font-bold text-xs shadow-sm transition active:scale-95 cursor-pointer"
-                  >
-                    <span>{isFr ? 'Se connecter avec Google' : 'Sign in with Google'}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={isAuthLoading}
+                      onClick={() => void handleGoogleSignIn('auto')}
+                      className="flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 font-bold text-xs shadow-sm transition active:scale-95 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                    >
+                      {isAuthLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                      <span>
+                        {isAuthLoading
+                          ? isFr
+                            ? `Connexion (${String(elapsedSeconds).padStart(2, '0')}s)...`
+                            : `Signing in (${String(elapsedSeconds).padStart(2, '0')}s)...`
+                          : isFr
+                          ? 'Se connecter avec Google'
+                          : 'Sign in with Google'}
+                      </span>
+                    </button>
+
+                    {!isAuthLoading && !diagSnapshot.environment.isInIframe && (
+                      <button
+                        type="button"
+                        onClick={() => void handleGoogleSignIn('redirect')}
+                        className="flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 transition whitespace-nowrap cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                        <span>{isFr ? 'Redirection' : 'Redirect'}</span>
+                      </button>
+                    )}
+
+                    {isAuthLoading && (
+                      <button
+                        type="button"
+                        onClick={handleCancelGoogleSignIn}
+                        className="flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 transition whitespace-nowrap cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>{isFr ? 'Annuler' : 'Cancel'}</span>
+                      </button>
+                    )}
+                  </>
                 )}
 
                 <button
                   type="button"
                   onClick={() => forgetByobConfig()}
-                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-rose-600 dark:text-rose-300 transition cursor-pointer"
+                  className="flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-rose-600 dark:text-rose-300 transition whitespace-nowrap cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>{isFr ? 'Oublier config BYOB & Déconnexion' : 'Forget BYOB Config & Log Out'}</span>
@@ -1022,7 +1086,7 @@ export const FirebaseSyncScreen: React.FC = () => {
               <button
                 type="button"
                 onClick={() => logout()}
-                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 dark:bg-teal-500 dark:hover:bg-teal-400 text-white dark:text-slate-950 font-bold text-xs transition cursor-pointer"
+                className="flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 dark:bg-teal-500 dark:hover:bg-teal-400 text-white dark:text-slate-950 font-bold text-xs transition whitespace-nowrap cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>{isFr ? 'Quitter Démo & Connecter Firestore' : 'Exit Demo & Connect Firestore'}</span>
@@ -1030,6 +1094,57 @@ export const FirebaseSyncScreen: React.FC = () => {
             )}
           </div>
         </div>
+
+        {isAuthLoading && (
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
+              <span>
+                {diagSnapshot.environment.modeLabel}
+                {diagSnapshot.environment.hostname ? ` · ${diagSnapshot.environment.hostname}` : ''}
+              </span>
+              <span className="font-mono tabular-nums text-[11px]">
+                {String(elapsedSeconds).padStart(2, '0')}s
+              </span>
+            </div>
+            {diagSnapshot.trace.length > 0 && (
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-0.5 text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                {diagSnapshot.trace.slice(-3).map((entry, idx) => (
+                  <div key={`${entry.timestamp}-${idx}`} className="truncate">
+                    • {entry.stage}
+                  </div>
+                ))}
+              </div>
+            )}
+            {(diagSnapshot.isStalled || elapsedSeconds >= 8) && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {!diagSnapshot.environment.isInIframe && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelGoogleAuth();
+                      void handleGoogleSignIn('redirect');
+                    }}
+                    className="min-h-[44px] px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 dark:bg-teal-500 dark:hover:bg-teal-400 text-white dark:text-slate-950 font-semibold text-xs transition inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>{isFr ? 'Basculer vers Redirection' : 'Switch to Redirect'}</span>
+                  </button>
+                )}
+                {diagSnapshot.environment.isInIframe && typeof window !== 'undefined' && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[44px] px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 dark:bg-teal-500 dark:hover:bg-teal-400 text-white dark:text-slate-950 font-semibold text-xs transition inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>{isFr ? 'Ouvrir dans un onglet' : 'Open in Browser Tab'}</span>
+                  </a>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {authError && (
           <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/40 text-rose-700 dark:text-rose-200 text-xs space-y-2 leading-relaxed">

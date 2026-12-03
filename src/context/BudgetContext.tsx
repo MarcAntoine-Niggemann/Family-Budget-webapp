@@ -73,17 +73,21 @@ import {
 } from '../services/openBankingService';
 import {
   AuthUserInfo,
-  consumePendingByobConfig,
+  awaitPendingRedirectResolution,
+  consumeCachedRedirectUser,
   getOrInitAuth,
+  resolvePendingRedirectOnce,
   signInWithGoogle,
   signOutGoogle,
-  subscribeToAuth,
-  checkRedirectAuthResult
+  subscribeToAuth
 } from '../services/firebaseAuthService';
 import {
-  clearAuthTrace,
+  beginAuthAttempt,
+  cancelActiveAuthAttempt,
+  finishAuthAttempt,
   formatCspSummary,
   initAuthDiagnostics,
+  isCurrentAuthAttempt,
   recordAuthTrace
 } from '../utils/authDiagnostics';
 
@@ -121,6 +125,7 @@ export interface SplitInputItem {
 export interface VaultActionResult {
   success: boolean;
   redirecting?: boolean;
+  cancelled?: boolean;
   vaultUnlocked?: boolean;
   biometricVerified?: boolean;
   needsPinForDecrypt?: boolean;
@@ -186,14 +191,18 @@ interface BudgetContextType {
   setupProtectedVaultAndConnect: (
     byob: { projectId: string; apiKey: string; applicationId?: string; familyName?: string },
     protection: VaultProtectionInput,
-    options?: { resetLocalData?: boolean }
+    options?: { resetLocalData?: boolean; method?: 'auto' | 'popup' | 'redirect' }
   ) => Promise<VaultActionResult>;
-  continueUnlockedByobWithGoogle: (overrideByob?: {
-    projectId: string;
-    apiKey: string;
-    applicationId?: string;
-    familyName?: string;
-  }) => Promise<VaultActionResult>;
+  continueUnlockedByobWithGoogle: (
+    overrideByob?: {
+      projectId: string;
+      apiKey: string;
+      applicationId?: string;
+      familyName?: string;
+    },
+    options?: { method?: 'auto' | 'popup' | 'redirect' }
+  ) => Promise<VaultActionResult>;
+  cancelGoogleAuth: () => void;
   enrollOrUpdateBiometrics: (currentPin?: string) => Promise<{ success: boolean; prfSupported?: boolean; error?: string }>;
   updateVaultPin: (newPin: string, currentPin?: string) => Promise<{ success: boolean; error?: string }>;
   removeVaultPin: () => Promise<{ success: boolean; error?: string }>;
@@ -268,7 +277,12 @@ interface BudgetContextType {
   ) => Promise<{ success: boolean; message: string; accounts: OpenBankingAccountDto[] }>;
 
   firebaseUser: AuthUserInfo | null;
-  loginWithGoogle: () => Promise<{ success: boolean; error?: string }>;
+  loginWithGoogle: (options?: { method?: 'auto' | 'popup' | 'redirect' }) => Promise<{
+    success: boolean;
+    redirecting?: boolean;
+    cancelled?: boolean;
+    error?: string;
+  }>;
 }
 
 const BudgetContext = createContext<BudgetContextType | undefined>(undefined);
@@ -508,60 +522,26 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Handle Google redirect OAuth return on mount + subscribe to Firebase Auth ONLY after vault unlock
   useEffect(() => {
-    const pendingByob = consumePendingByobConfig();
-    if (pendingByob && pendingByob.projectId && pendingByob.apiKey) {
-      const tempCfg: Partial<FirebaseConfigEntity> = {
-        projectId: pendingByob.projectId,
-        apiKey: pendingByob.apiKey,
-        applicationId: pendingByob.applicationId
-      };
-      checkRedirectAuthResult(tempCfg).then(({ user, error }) => {
-        if (error) {
-          setSyncState(prev => ({
-            ...prev,
-            lastSyncStatus: 'ERROR',
-            lastSyncMessage: error
-          }));
-          showToast(error);
-          return;
-        }
-        if (user) {
-          if (!user.email || !user.emailVerified) {
-            const verifyErr =
-              language === 'fr'
-                ? 'Le compte Google doit disposer d’une adresse e-mail vérifiée.'
-                : 'Your Google account must have a verified email address.';
-            setSyncState(prev => ({
-              ...prev,
-              lastSyncStatus: 'ERROR',
-              lastSyncMessage: verifyErr
-            }));
-            showToast(verifyErr);
-            return;
-          }
-          setFirebaseUser(user);
-          showToast(
-            language === 'fr'
-              ? 'Connexion Google validée. Déverrouillez le coffre avec votre empreinte ou code PIN.'
-              : 'Google Sign-In completed. Unlock your vault with your fingerprint or PIN.'
-          );
-          return;
-        }
-        const auth = getOrInitAuth(tempCfg);
-        if (!auth?.currentUser) {
-          const redirectEmptyErr =
-            language === 'fr'
-              ? 'La redirection Google OAuth est revenue sans session active (cookies tiers / stockage partitionné bloqué). Autorisez les popups ou ouvrez l’application dans un onglet dédié.'
-              : 'Google OAuth redirect returned without an active session (blocked third-party storage). Allow browser popups or open the app in a dedicated tab.';
-          setSyncState(prev => ({
-            ...prev,
-            lastSyncStatus: 'ERROR',
-            lastSyncMessage: redirectEmptyErr
-          }));
-          showToast(redirectEmptyErr);
-        }
-      });
-    }
+    resolvePendingRedirectOnce(language).then(res => {
+      if (!res.pendingByob) return;
+      if (res.error) {
+        setSyncState(prev => ({
+          ...prev,
+          lastSyncStatus: 'ERROR',
+          lastSyncMessage: res.error
+        }));
+        showToast(res.error);
+        return;
+      }
+      if (res.user) {
+        setFirebaseUser(res.user);
+        showToast(
+          language === 'fr'
+            ? 'Connexion Google validée. Déverrouillez le coffre avec votre empreinte ou code PIN.'
+            : 'Google Sign-In completed. Unlock your vault with your fingerprint or PIN.'
+        );
+      }
+    });
 
     const activeProjectId = isVaultUnlocked
       ? config.projectId?.trim() || savedByobConfig?.projectId?.trim() || ''
@@ -791,6 +771,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
    * plus the active Firebase Auth session for fast biometric/PIN re-entry.
    */
   const lockVault = () => {
+    cancelActiveAuthAttempt(language === 'fr' ? 'Coffre verrouillé' : 'Vault locked');
     persistCounterRef.current++;
     activeDekRef.current = null;
     setIsVaultUnlocked(false);
@@ -811,6 +792,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
    * - Preserves ONLY the AES-256-GCM encrypted BYOB vault config and lock metadata.
    */
   const logout = async () => {
+    cancelActiveAuthAttempt(language === 'fr' ? 'Déconnexion' : 'Logged out');
     persistCounterRef.current++;
     const targetCfg = savedByobConfig || config;
     await signOutGoogle(targetCfg);
@@ -831,6 +813,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const forgetByobConfig = async () => {
+    cancelActiveAuthAttempt(language === 'fr' ? 'Configuration oubliée' : 'Config forgotten');
     persistCounterRef.current++;
     const targetCfg = savedByobConfig || config;
     await signOutGoogle(targetCfg);
@@ -2500,6 +2483,9 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }));
 
       recordAuthTrace(`Vérification de session Firebase existante (${decryptedByob.projectId})...`);
+      const redirectRes = await awaitPendingRedirectResolution();
+      const cachedRedirect = consumeCachedRedirectUser();
+
       const auth = getOrInitAuth(decryptedByob);
       if (auth) {
         try {
@@ -2513,21 +2499,36 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       const activeFbUser = auth?.currentUser;
-      if (activeFbUser && activeFbUser.email && activeFbUser.emailVerified) {
-        recordAuthTrace(`Session Firebase active trouvée (${activeFbUser.email}) — synchronisation Firestore...`);
-        const userInfo: AuthUserInfo = {
-          uid: activeFbUser.uid,
-          email: activeFbUser.email,
-          displayName: activeFbUser.displayName,
-          photoURL: activeFbUser.photoURL,
-          emailVerified: activeFbUser.emailVerified
-        };
-        const syncRes = await completeByobSetupWithUser(decryptedByob, userInfo, false, dek);
+      const resolvedUser: AuthUserInfo | null =
+        activeFbUser && activeFbUser.email && activeFbUser.emailVerified
+          ? {
+              uid: activeFbUser.uid,
+              email: activeFbUser.email,
+              displayName: activeFbUser.displayName,
+              photoURL: activeFbUser.photoURL,
+              emailVerified: activeFbUser.emailVerified
+            }
+          : cachedRedirect || (redirectRes?.user?.email && redirectRes.user.emailVerified ? redirectRes.user : null);
+
+      if (resolvedUser && resolvedUser.email && resolvedUser.emailVerified) {
+        recordAuthTrace(`Session Firebase active trouvée (${resolvedUser.email}) — synchronisation Firestore...`);
+        const syncRes = await completeByobSetupWithUser(decryptedByob, resolvedUser, false, dek);
         return {
           success: syncRes.success,
           vaultUnlocked: true,
           biometricVerified: true,
           error: syncRes.error
+        };
+      }
+
+      if (redirectRes?.error) {
+        recordAuthTrace(`Échec retour redirection Google: ${redirectRes.error}`);
+        return {
+          success: false,
+          vaultUnlocked: true,
+          biometricVerified: true,
+          needsGoogleAuth: true,
+          error: redirectRes.error
         };
       }
 
@@ -2554,7 +2555,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const unlockVaultWithBiometrics = async (): Promise<VaultActionResult> => {
-    clearAuthTrace('Déverrouillage biométrique WebAuthn...');
+    beginAuthAttempt('Déverrouillage biométrique WebAuthn...');
     const meta = vaultLockMeta || loadVaultLockMeta();
     if (!meta || !hasEncryptedByobConfig()) {
       return {
@@ -2644,7 +2645,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const unlockVaultWithPin = async (pin: string): Promise<VaultActionResult> => {
-    clearAuthTrace('Déchiffrement PBKDF2-SHA256 du coffre local...');
+    beginAuthAttempt('Déchiffrement PBKDF2-SHA256 du coffre local...');
     const cleanPin = pin.trim();
     if (!cleanPin) {
       return {
@@ -2733,15 +2734,16 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const setupProtectedVaultAndConnect = async (
     byob: { projectId: string; apiKey: string; applicationId?: string; familyName?: string },
     protection: VaultProtectionInput,
-    options?: { resetLocalData?: boolean }
+    options?: { resetLocalData?: boolean; method?: 'auto' | 'popup' | 'redirect' }
   ): Promise<VaultActionResult> => {
-    clearAuthTrace('1/4 · Dérivation des clés AES-256-GCM locales...');
+    const { attemptId, signal } = beginAuthAttempt('1/4 · Dérivation des clés AES-256-GCM locales...');
     try {
       const hasPrf = Boolean(protection.biometricCredId && protection.prfSecret && protection.prfSalt);
       const cleanPin = protection.pin?.trim() || '';
       const hasPin = cleanPin.length >= MIN_VAULT_PASSPHRASE_LENGTH;
 
       if (!hasPrf && !hasPin) {
+        finishAuthAttempt(attemptId);
         return {
           success: false,
           error:
@@ -2770,7 +2772,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       try {
         if (hasPrf && protection.prfSecret && protection.prfSalt) {
-          recordAuthTrace('1/4 · Dérivation HKDF depuis WebAuthn PRF...');
+          recordAuthTrace('1/4 · Dérivation HKDF depuis WebAuthn PRF...', attemptId);
           const hkdfSalt = generateRandomBytes(16);
           const kekPrf = await deriveKekFromPrfSecret(protection.prfSecret, hkdfSalt);
           meta.prfSaltBase64 = uint8ToBase64(protection.prfSalt);
@@ -2779,7 +2781,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
 
         if (hasPin) {
-          recordAuthTrace(`1/4 · Dérivation PBKDF2 (${PBKDF2_ITERATIONS.toLocaleString()} itérations)...`);
+          recordAuthTrace(`1/4 · Dérivation PBKDF2 (${PBKDF2_ITERATIONS.toLocaleString()} itérations)...`, attemptId);
           const pinSalt = generateRandomBytes(16);
           const kekPin = await deriveKekFromPin(cleanPin, pinSalt, PBKDF2_ITERATIONS);
           meta.pinSaltBase64 = uint8ToBase64(pinSalt);
@@ -2791,7 +2793,11 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         rawDek.fill(0);
       }
 
-      recordAuthTrace('2/4 · Sauvegarde chiffrée du coffre dans localStorage...');
+      if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
+        return { success: false, cancelled: true };
+      }
+
+      recordAuthTrace('2/4 · Sauvegarde chiffrée du coffre dans localStorage...', attemptId);
       saveVaultLockMeta(meta);
       setVaultLockMeta(meta);
       await saveEncryptedByobConfig(cleanByob, dek);
@@ -2807,14 +2813,31 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const isSameProject = savedByobConfig?.projectId?.trim() === cleanByob.projectId;
       const shouldReset = options?.resetLocalData !== undefined ? options.resetLocalData : !isSameProject;
 
-      recordAuthTrace('3/4 · Demande d’authentification Google OAuth...');
-      const googleRes = await signInWithGoogle(cleanByob, {
-        projectId: cleanByob.projectId,
-        apiKey: cleanByob.apiKey,
-        applicationId: cleanByob.applicationId || '',
-        familyName: cleanByob.familyName || 'Private Family Vault',
-        resetLocalData: shouldReset
-      });
+      recordAuthTrace('3/4 · Demande d’authentification Google OAuth...', attemptId);
+      const googleRes = await signInWithGoogle(
+        cleanByob,
+        {
+          projectId: cleanByob.projectId,
+          apiKey: cleanByob.apiKey,
+          applicationId: cleanByob.applicationId || '',
+          familyName: cleanByob.familyName || 'Private Family Vault',
+          resetLocalData: shouldReset
+        },
+        {
+          method: options?.method,
+          attemptId,
+          signal,
+          language
+        }
+      );
+
+      if (googleRes.cancelled || !isCurrentAuthAttempt(attemptId)) {
+        return {
+          success: false,
+          cancelled: true,
+          vaultUnlocked: true
+        };
+      }
 
       if (googleRes.redirecting) {
         return {
@@ -2826,6 +2849,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       if (!googleRes.success || !googleRes.user) {
+        finishAuthAttempt(attemptId);
         return {
           success: false,
           vaultUnlocked: true,
@@ -2837,6 +2861,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       const syncRes = await completeByobSetupWithUser(cleanByob, googleRes.user, shouldReset, dek);
+      finishAuthAttempt(attemptId);
       return {
         success: syncRes.success,
         vaultUnlocked: true,
@@ -2844,6 +2869,10 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         message: syncRes.message
       };
     } catch (err: any) {
+      if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
+        return { success: false, cancelled: true, vaultUnlocked: isVaultUnlocked };
+      }
+      finishAuthAttempt(attemptId);
       const code = err?.code ? ` [${err.code}]` : '';
       const csp = formatCspSummary();
       const errMsg =
@@ -2864,16 +2893,20 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   /**
    * Proceeds with Google Sign-In ONLY AFTER the vault DEK is already unlocked in memory.
    */
-  const continueUnlockedByobWithGoogle = async (overrideByob?: {
-    projectId: string;
-    apiKey: string;
-    applicationId?: string;
-    familyName?: string;
-  }): Promise<VaultActionResult> => {
-    clearAuthTrace('1/3 · Préparation de la session Google OAuth...');
+  const continueUnlockedByobWithGoogle = async (
+    overrideByob?: {
+      projectId: string;
+      apiKey: string;
+      applicationId?: string;
+      familyName?: string;
+    },
+    options?: { method?: 'auto' | 'popup' | 'redirect' }
+  ): Promise<VaultActionResult> => {
+    const { attemptId, signal } = beginAuthAttempt('1/3 · Préparation de la session Google OAuth...');
     try {
       const dek = activeDekRef.current;
       if (!isVaultUnlocked || !dek) {
+        finishAuthAttempt(attemptId);
         return {
           success: false,
           error:
@@ -2893,6 +2926,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         : savedByobConfig || (await loadEncryptedByobConfig(dek));
 
       if (!targetByob) {
+        finishAuthAttempt(attemptId);
         return {
           success: false,
           error:
@@ -2920,12 +2954,19 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             ]
           : [];
       if (overrideByob) {
-        recordAuthTrace('1/3 · Mise à jour de la config BYOB chiffrée...');
+        recordAuthTrace('1/3 · Mise à jour de la config BYOB chiffrée...', attemptId);
         await saveEncryptedByobConfig(targetByob, dek);
         setSavedByobConfig(targetByob);
       }
 
-      recordAuthTrace(`2/3 · Vérification de l’état Firebase Auth (${targetByob.projectId})...`);
+      if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
+        return { success: false, cancelled: true, vaultUnlocked: true };
+      }
+
+      recordAuthTrace(`2/3 · Vérification de l’état Firebase Auth (${targetByob.projectId})...`, attemptId);
+      const redirectRes = await awaitPendingRedirectResolution();
+      const cachedRedirect = consumeCachedRedirectUser();
+
       const auth = getOrInitAuth(targetByob);
       if (auth) {
         try {
@@ -2938,23 +2979,37 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
 
+      if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
+        return { success: false, cancelled: true, vaultUnlocked: true };
+      }
+
       const existingUser = auth?.currentUser;
-      if (existingUser && existingUser.email && existingUser.emailVerified && isSameProject) {
-        recordAuthTrace(`Session Google active détectée (${existingUser.email}) — synchronisation Firestore...`);
-        const userInfo: AuthUserInfo = {
-          uid: existingUser.uid,
-          email: existingUser.email,
-          displayName: existingUser.displayName,
-          photoURL: existingUser.photoURL,
-          emailVerified: existingUser.emailVerified
-        };
+      const resolvedExistingUser: AuthUserInfo | null =
+        existingUser && existingUser.email && existingUser.emailVerified && isSameProject
+          ? {
+              uid: existingUser.uid,
+              email: existingUser.email,
+              displayName: existingUser.displayName,
+              photoURL: existingUser.photoURL,
+              emailVerified: existingUser.emailVerified
+            }
+          : isSameProject
+          ? cachedRedirect || (redirectRes?.user?.email && redirectRes.user.emailVerified ? redirectRes.user : null)
+          : null;
+
+      if (resolvedExistingUser && resolvedExistingUser.email && resolvedExistingUser.emailVerified) {
+        recordAuthTrace(
+          `Session Google active détectée (${resolvedExistingUser.email}) — synchronisation Firestore...`,
+          attemptId
+        );
         const syncRes = await completeByobSetupWithUser(
           targetByob,
-          userInfo,
+          resolvedExistingUser,
           false,
           dek,
           explicitVaultRenameOutbox
         );
+        finishAuthAttempt(attemptId);
         return {
           success: syncRes.success,
           vaultUnlocked: true,
@@ -2962,14 +3017,31 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
       }
 
-      recordAuthTrace('2/3 · Ouverture de la connexion Google OAuth...');
-      const googleRes = await signInWithGoogle(targetByob, {
-        projectId: targetByob.projectId,
-        apiKey: targetByob.apiKey,
-        applicationId: targetByob.applicationId || '',
-        familyName: targetByob.familyName || 'Private Family Vault',
-        resetLocalData: !isSameProject
-      });
+      recordAuthTrace('2/3 · Ouverture de la connexion Google OAuth...', attemptId);
+      const googleRes = await signInWithGoogle(
+        targetByob,
+        {
+          projectId: targetByob.projectId,
+          apiKey: targetByob.apiKey,
+          applicationId: targetByob.applicationId || '',
+          familyName: targetByob.familyName || 'Private Family Vault',
+          resetLocalData: !isSameProject
+        },
+        {
+          method: options?.method,
+          attemptId,
+          signal,
+          language
+        }
+      );
+
+      if (googleRes.cancelled || !isCurrentAuthAttempt(attemptId)) {
+        return {
+          success: false,
+          cancelled: true,
+          vaultUnlocked: true
+        };
+      }
 
       if (googleRes.redirecting) {
         return {
@@ -2981,6 +3053,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       if (!googleRes.success || !googleRes.user) {
+        finishAuthAttempt(attemptId);
         return {
           success: false,
           vaultUnlocked: true,
@@ -2998,12 +3071,17 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         dek,
         explicitVaultRenameOutbox
       );
+      finishAuthAttempt(attemptId);
       return {
         success: syncRes.success,
         vaultUnlocked: true,
         error: syncRes.error
       };
     } catch (err: any) {
+      if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
+        return { success: false, cancelled: true, vaultUnlocked: true };
+      }
+      finishAuthAttempt(attemptId);
       const code = err?.code ? ` [${err.code}]` : '';
       const csp = formatCspSummary();
       const errMsg =
@@ -3020,6 +3098,12 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         error: errMsg
       };
     }
+  };
+
+  const cancelGoogleAuth = () => {
+    cancelActiveAuthAttempt(
+      language === 'fr' ? 'Authentification annulée par l’utilisateur' : 'Authentication cancelled by user'
+    );
   };
 
   /**
@@ -3280,9 +3364,20 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return { success: true };
   };
 
-  const loginWithGoogle = async (): Promise<{ success: boolean; error?: string }> => {
+  const loginWithGoogle = async (options?: {
+    method?: 'auto' | 'popup' | 'redirect';
+  }): Promise<{
+    success: boolean;
+    redirecting?: boolean;
+    cancelled?: boolean;
+    error?: string;
+  }> => {
+    const { attemptId, signal } = beginAuthAttempt(
+      language === 'fr' ? 'Connexion Google OAuth...' : 'Google OAuth Sign-In...'
+    );
     try {
       if (!isVaultUnlocked || !activeDekRef.current) {
+        finishAuthAttempt(attemptId);
         return {
           success: false,
           error:
@@ -3292,7 +3387,31 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
       }
 
-      const res = await signInWithGoogle(config);
+      const res = await signInWithGoogle(
+        config,
+        {
+          projectId: config.projectId,
+          apiKey: config.apiKey,
+          applicationId: config.applicationId || '',
+          familyName: config.familyName || 'Private Family Vault',
+          resetLocalData: false
+        },
+        {
+          method: options?.method,
+          attemptId,
+          signal,
+          language
+        }
+      );
+
+      if (res.cancelled || !isCurrentAuthAttempt(attemptId)) {
+        return { success: false, cancelled: true };
+      }
+
+      if (res.redirecting) {
+        return { success: false, redirecting: true, error: res.error };
+      }
+
       if (res.success && res.user) {
         setFirebaseUser(res.user);
         const updatedCfg: FirebaseConfigEntity = {
@@ -3333,11 +3452,14 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (result.success) {
           setSessionMode('FIRESTORE');
         }
+        finishAuthAttempt(attemptId);
         return { success: result.success, error: result.success ? undefined : result.message };
       } else if (res.error) {
+        finishAuthAttempt(attemptId);
         showToast(res.error);
         return { success: false, error: res.error };
       }
+      finishAuthAttempt(attemptId);
       return {
         success: false,
         error:
@@ -3346,6 +3468,10 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             : 'Google Sign-In failed without returning a user.'
       };
     } catch (err: any) {
+      if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
+        return { success: false, cancelled: true };
+      }
+      finishAuthAttempt(attemptId);
       const code = err?.code ? ` [${err.code}]` : '';
       const errMsg =
         (language === 'fr'
@@ -3463,6 +3589,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         unlockVaultWithPin,
         setupProtectedVaultAndConnect,
         continueUnlockedByobWithGoogle,
+        cancelGoogleAuth,
         enrollOrUpdateBiometrics,
         updateVaultPin,
         removeVaultPin,

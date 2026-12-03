@@ -15,7 +15,9 @@ import {
   ChevronDown,
   ChevronUp,
   KeyRound,
-  Lock
+  Lock,
+  ExternalLink,
+  X
 } from 'lucide-react';
 import { useBudget } from '../context/BudgetContext';
 import { QrCodeScannerModal } from '../components/QrCodeScannerModal';
@@ -51,6 +53,7 @@ export const LoginScreen: React.FC = () => {
     unlockVaultWithPin,
     setupProtectedVaultAndConnect,
     continueUnlockedByobWithGoogle,
+    cancelGoogleAuth,
     forgetByobConfig,
     language,
     setLanguage,
@@ -101,6 +104,7 @@ export const LoginScreen: React.FC = () => {
   const [copiedError, setCopiedError] = useState(false);
   const [showRulesPanel, setShowRulesPanel] = useState(false);
   const [diagSnapshot, setDiagSnapshot] = useState(() => getAuthDiagnosticsSnapshot());
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const autoPromptAttemptedRef = useRef(false);
   const setupErrorRef = useRef<HTMLDivElement | null>(null);
@@ -207,6 +211,20 @@ export const LoginScreen: React.FC = () => {
   }, [isLoading]);
 
   useEffect(() => {
+    if (!isLoading) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const startedAt = diagSnapshot.authStartedAt || Date.now();
+    const updateElapsed = () => {
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    };
+    updateElapsed();
+    const interval = setInterval(updateElapsed, 1000);
+    return () => clearInterval(interval);
+  }, [isLoading, diagSnapshot.authStartedAt]);
+
+  useEffect(() => {
     if (syncState.lastSyncStatus === 'ERROR' && syncState.lastSyncMessage) {
       setErrorMsg(syncState.lastSyncMessage);
     }
@@ -305,13 +323,35 @@ export const LoginScreen: React.FC = () => {
     }
   };
 
-  const handleUnlockedGoogleContinue = async () => {
+  const handleCancelAuth = () => {
+    cancelGoogleAuth();
+    setIsLoading(false);
+    setLoadingStage(null);
+    setNoticeMsg(
+      isFr
+        ? 'Connexion Google interrompue. Vous pouvez réessayer ou utiliser la redirection navigateur.'
+        : 'Google sign-in cancelled. You can retry or switch to browser redirect sign-in.'
+    );
+  };
+
+  const handleUnlockedGoogleContinue = async (method: 'auto' | 'popup' | 'redirect' = 'auto') => {
     setErrorMsg(null);
     setNoticeMsg(null);
     setIsLoading(true);
-    setLoadingStage(isFr ? 'Connexion Google OAuth & synchronisation Firestore...' : 'Google OAuth & Firestore sync...');
+    setLoadingStage(
+      method === 'redirect'
+        ? isFr
+          ? 'Redirection Google OAuth...'
+          : 'Starting Google OAuth redirect...'
+        : isFr
+        ? 'Connexion Google OAuth & synchronisation Firestore...'
+        : 'Google OAuth & Firestore sync...'
+    );
     try {
-      const res = await continueUnlockedByobWithGoogle();
+      const res = await continueUnlockedByobWithGoogle(undefined, { method });
+      if (res.cancelled) {
+        return;
+      }
       if (res.redirecting) {
         setNoticeMsg(res.error || (isFr ? 'Redirection Google en cours...' : 'Redirecting to Google...'));
         return;
@@ -371,8 +411,7 @@ export const LoginScreen: React.FC = () => {
     }
   };
 
-  const handleConnectByob = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runByobConnect = async (method: 'auto' | 'popup' | 'redirect' = 'auto') => {
     setErrorMsg(null);
     setNoticeMsg(null);
 
@@ -394,14 +433,28 @@ export const LoginScreen: React.FC = () => {
     // If vault is already unlocked (editing config), skip re-enrollment and connect directly
     if (isVaultUnlocked && hasSavedVault) {
       setIsLoading(true);
-      setLoadingStage(isFr ? 'Connexion Google & synchronisation Firestore...' : 'Connecting Google & Firestore...');
+      setLoadingStage(
+        method === 'redirect'
+          ? isFr
+            ? 'Redirection Google OAuth...'
+            : 'Starting Google OAuth redirect...'
+          : isFr
+          ? 'Connexion Google & synchronisation Firestore...'
+          : 'Connecting Google & Firestore...'
+      );
       try {
-        const res = await continueUnlockedByobWithGoogle({
-          projectId: projectId.trim(),
-          apiKey: apiKey.trim(),
-          applicationId: applicationId.trim(),
-          familyName: familyName.trim()
-        });
+        const res = await continueUnlockedByobWithGoogle(
+          {
+            projectId: projectId.trim(),
+            apiKey: apiKey.trim(),
+            applicationId: applicationId.trim(),
+            familyName: familyName.trim()
+          },
+          { method }
+        );
+        if (res.cancelled) {
+          return;
+        }
         if (res.redirecting) {
           setNoticeMsg(res.error || (isFr ? 'Redirection vers Google en cours...' : 'Redirecting to Google...'));
           return;
@@ -462,8 +515,12 @@ export const LoginScreen: React.FC = () => {
           prfSalt: setupPrfSalt,
           pin: needPin ? setupPin.trim() : undefined
         },
-        { resetLocalData: true }
+        { resetLocalData: true, method }
       );
+
+      if (res.cancelled) {
+        return;
+      }
 
       if (res.redirecting) {
         setNoticeMsg(res.error || (isFr ? 'Redirection vers Google en cours...' : 'Redirecting to Google...'));
@@ -484,6 +541,11 @@ export const LoginScreen: React.FC = () => {
       setIsLoading(false);
       setLoadingStage(null);
     }
+  };
+
+  const handleConnectByob = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runByobConnect('auto');
   };
 
   const handleQrCodeScanned = (scannedString: string) => {
@@ -581,6 +643,102 @@ export const LoginScreen: React.FC = () => {
     hasSetupPrf ||
     (setupPin.trim().length >= MIN_VAULT_PASSPHRASE_LENGTH &&
       setupPin.trim() === setupPinConfirm.trim());
+
+  const env = diagSnapshot.environment;
+  const showRedirectFallbackInProgress =
+    !env.isInIframe && (env.isStandalonePwa || diagSnapshot.isStalled || elapsedSeconds >= 8);
+  const currentTabUrl = typeof window !== 'undefined' ? window.location.href : '';
+
+  const renderLiveProgressPanel = (onTriggerRedirect: () => void) => {
+    if (!isLoading) return null;
+    return (
+      <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-left space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <RefreshCw className="w-4 h-4 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
+            <span className="font-semibold text-slate-900 dark:text-white truncate">
+              {loadingStage || (isFr ? 'Authentification Google en cours...' : 'Authenticating with Google...')}
+            </span>
+          </div>
+          <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+            {String(elapsedSeconds).padStart(2, '0')}s
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+          <span>{env.modeLabel}</span>
+          {env.hostname && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono truncate max-w-[200px]">{env.hostname}</span>
+            </>
+          )}
+          {diagSnapshot.activeFlow && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>{diagSnapshot.activeFlow === 'redirect' ? 'Redirect' : 'Popup'}</span>
+            </>
+          )}
+        </div>
+
+        {diagSnapshot.trace.length > 0 && (
+          <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800 space-y-1 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+            {diagSnapshot.trace.slice(-4).map((entry, idx) => (
+              <div key={`${entry.timestamp}-${idx}`} className="truncate">
+                • {entry.stage}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {(diagSnapshot.isStalled || elapsedSeconds >= 8) && (
+          <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed pt-1">
+            {env.isInIframe
+              ? isFr
+                ? 'La fenêtre Google tarde à répondre dans cet aperçu intégré. Ouvrez l’application dans un nouvel onglet pour vous connecter directement.'
+                : 'Google sign-in is taking longer inside this embedded frame. Open the app in a dedicated browser tab to sign in directly.'
+              : isFr
+              ? 'La fenêtre popup tarde à répondre (fréquent sur PWA installée). Vous pouvez basculer vers la connexion par redirection.'
+              : 'The popup is taking longer than usual (common in installed PWAs). You can switch to redirect sign-in below.'}
+          </p>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={handleCancelAuth}
+            className="min-h-[44px] px-3.5 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs transition inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>{isFr ? 'Annuler' : 'Cancel'}</span>
+          </button>
+
+          {showRedirectFallbackInProgress && (
+            <button
+              type="button"
+              onClick={onTriggerRedirect}
+              className="min-h-[44px] px-3.5 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 dark:bg-teal-500 dark:hover:bg-teal-400 text-white dark:text-slate-950 font-semibold text-xs transition inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>{isFr ? 'Utiliser la redirection' : 'Try Redirect Sign-In'}</span>
+            </button>
+          )}
+
+          {env.isInIframe && currentTabUrl && (
+            <a
+              href={currentTabUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[44px] px-3.5 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 dark:bg-teal-500 dark:hover:bg-teal-400 text-white dark:text-slate-950 font-semibold text-xs transition inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>{isFr ? 'Ouvrir dans un onglet' : 'Open in Browser Tab'}</span>
+            </a>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col justify-center items-center p-4 sm:p-6">
@@ -799,12 +957,13 @@ export const LoginScreen: React.FC = () => {
                 </div>
               ) : (
                 /* STEP 2: VAULT UNLOCKED — GOOGLE SIGN-IN REVEALED ONLY NOW */
-                <button
-                  type="button"
-                  disabled={isLoading}
-                  onClick={handleUnlockedGoogleContinue}
-                  className="w-full py-3.5 px-4 rounded-xl bg-white hover:bg-slate-50 dark:hover:bg-slate-100 border border-slate-300 dark:border-transparent text-slate-900 font-bold text-sm transition flex items-center justify-center gap-2.5 disabled:opacity-60 whitespace-nowrap cursor-pointer shadow-sm"
-                >
+                <div className="space-y-3 pt-1">
+                  <button
+                    type="button"
+                    disabled={isLoading}
+                    onClick={() => handleUnlockedGoogleContinue('auto')}
+                    className="w-full min-h-[44px] py-3.5 px-4 rounded-xl bg-white hover:bg-slate-50 dark:hover:bg-slate-100 border border-slate-300 dark:border-transparent text-slate-900 font-bold text-sm transition flex items-center justify-center gap-2.5 disabled:opacity-60 whitespace-nowrap cursor-pointer shadow-sm"
+                  >
                     {isLoading ? (
                       <>
                         <RefreshCw className="w-4 h-4 animate-spin text-teal-600 shrink-0" />
@@ -818,8 +977,47 @@ export const LoginScreen: React.FC = () => {
                         </span>
                       </>
                     )}
-                </button>
+                  </button>
+
+                  {!isLoading && !env.isInIframe && (
+                    <button
+                      type="button"
+                      onClick={() => handleUnlockedGoogleContinue('redirect')}
+                      className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs transition flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                      <span>
+                        {env.isStandalonePwa
+                          ? isFr
+                            ? 'Connexion par redirection (recommandé en PWA)'
+                            : 'Sign in via Redirect (PWA fallback)'
+                          : isFr
+                          ? 'Ou utiliser la redirection Google'
+                          : 'Or sign in via Google Redirect'}
+                      </span>
+                    </button>
+                  )}
+
+                  {!isLoading && env.isInIframe && currentTabUrl && (
+                    <a
+                      href={currentTabUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs transition flex items-center justify-center gap-2 whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                      <span>
+                        {isFr ? 'Ouvrir dans un onglet navigateur (hors aperçu)' : 'Open in Browser Tab (iframe fallback)'}
+                      </span>
+                    </a>
+                  )}
+                </div>
               )}
+
+              {renderLiveProgressPanel(() => {
+                cancelGoogleAuth();
+                void handleUnlockedGoogleContinue('redirect');
+              })}
             </div>
 
             {showRulesPanel && (
@@ -1366,10 +1564,10 @@ export const LoginScreen: React.FC = () => {
                       <span className="whitespace-pre-line break-words flex-1">{errorMsg}</span>
                     </div>
                     {diagSnapshot.trace.length > 0 && (
-                      <div className="pl-6 text-[11px] font-mono text-rose-600/90 dark:text-rose-300/90 space-y-0.5 border-l-2 border-rose-200 dark:border-rose-500/30 ml-2">
+                      <div className="pl-6 pt-2 border-t border-rose-200/70 dark:border-rose-500/25 text-[11px] font-mono text-rose-600/90 dark:text-rose-300/90 space-y-0.5">
                         {diagSnapshot.trace.slice(-5).map((t, idx) => (
                           <div key={`${t.timestamp}-${idx}`} className="truncate">
-                            → {t.stage}
+                            • {t.stage}
                           </div>
                         ))}
                       </div>
@@ -1399,12 +1597,10 @@ export const LoginScreen: React.FC = () => {
                   </div>
                 )}
 
-                {isLoading && loadingStage && (
-                  <div className="p-3 rounded-xl bg-teal-50 dark:bg-teal-500/10 border border-teal-200 dark:border-teal-500/30 text-teal-800 dark:text-teal-200 text-xs flex items-center gap-2.5">
-                    <RefreshCw className="w-4 h-4 animate-spin text-teal-600 dark:text-teal-400 shrink-0" />
-                    <span className="font-medium break-words">{loadingStage}</span>
-                  </div>
-                )}
+                {renderLiveProgressPanel(() => {
+                  cancelGoogleAuth();
+                  void runByobConnect('redirect');
+                })}
 
                 {!isVaultUnlocked && !setupProtectionReady && (
                   <p className="text-[11px] text-amber-700 dark:text-amber-300/90 leading-snug">
@@ -1414,36 +1610,67 @@ export const LoginScreen: React.FC = () => {
                   </p>
                 )}
 
-                <button
-                  type="submit"
-                  disabled={isLoading}
-                  className="w-full py-3.5 px-4 rounded-xl bg-white hover:bg-slate-50 dark:hover:bg-slate-100 border border-slate-300 dark:border-transparent text-slate-900 font-bold text-sm transition flex items-center justify-center gap-3 disabled:opacity-50 whitespace-nowrap cursor-pointer shadow-sm"
-                >
-                  {isLoading ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin text-teal-600 shrink-0" />
-                      <span className="truncate">
-                        {loadingStage ||
-                          (isFr
-                            ? 'Chiffrement & Connexion Google...'
-                            : 'Encrypting Vault & Signing in...')}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <GoogleLogo />
+                <div className="space-y-2.5">
+                  <button
+                    type="submit"
+                    disabled={isLoading}
+                    className="w-full min-h-[44px] py-3.5 px-4 rounded-xl bg-white hover:bg-slate-50 dark:hover:bg-slate-100 border border-slate-300 dark:border-transparent text-slate-900 font-bold text-sm transition flex items-center justify-center gap-3 disabled:opacity-50 whitespace-nowrap cursor-pointer shadow-sm"
+                  >
+                    {isLoading ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin text-teal-600 shrink-0" />
+                        <span className="truncate">
+                          {loadingStage ||
+                            (isFr
+                              ? 'Chiffrement & Connexion Google...'
+                              : 'Encrypting Vault & Signing in...')}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <GoogleLogo />
+                        <span>
+                          {isVaultUnlocked
+                            ? isFr
+                              ? 'Enregistrer & Se connecter avec Google'
+                              : 'Save & Sign in with Google'
+                            : isFr
+                            ? 'Chiffrer le Coffre & Se connecter avec Google'
+                            : 'Encrypt Vault & Sign in with Google'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {!isLoading && !env.isInIframe && (env.isStandalonePwa || Boolean(errorMsg)) && (
+                    <button
+                      type="button"
+                      onClick={() => void runByobConnect('redirect')}
+                      className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs transition flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
                       <span>
-                        {isVaultUnlocked
-                          ? isFr
-                            ? 'Enregistrer & Se connecter avec Google'
-                            : 'Save & Sign in with Google'
-                          : isFr
-                          ? 'Chiffrer le Coffre & Se connecter avec Google'
-                          : 'Encrypt Vault & Sign in with Google'}
+                        {isFr
+                          ? 'Connexion par redirection Google (recommandé en PWA)'
+                          : 'Sign in via Google Redirect (PWA fallback)'}
                       </span>
-                    </>
+                    </button>
                   )}
-                </button>
+
+                  {!isLoading && env.isInIframe && currentTabUrl && (
+                    <a
+                      href={currentTabUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs transition flex items-center justify-center gap-2 whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                      <span>
+                        {isFr ? 'Ouvrir dans un onglet navigateur (hors aperçu)' : 'Open in Browser Tab (iframe fallback)'}
+                      </span>
+                    </a>
+                  )}
+                </div>
               </form>
             )}
 
