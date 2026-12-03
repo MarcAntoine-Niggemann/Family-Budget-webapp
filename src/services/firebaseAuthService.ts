@@ -60,6 +60,7 @@ export interface RedirectResolutionResult {
 
 let inFlightRedirectPromise: Promise<RedirectResolutionResult> | null = null;
 let cachedRedirectUser: AuthUserInfo | null = null;
+let lastPrewarmedKey = '';
 
 function parsePendingByobPayload(raw: string | null): PendingByobPayload | null {
   if (!raw) return null;
@@ -139,6 +140,22 @@ export function peekCachedRedirectUser(): AuthUserInfo | null {
   return cachedRedirectUser;
 }
 
+/**
+ * Returns true when the app origin differs from Firebase's `<projectId>.firebaseapp.com`
+ * (e.g. GitHub Pages `*.github.io`, localhost, preview URLs). Modern browsers partition
+ * third-party storage across origins, breaking Firebase's `signInWithRedirect` + `__/auth/iframe`.
+ */
+export function isCrossOriginAuthDomain(projectId?: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  const cleanProject = (projectId || '').trim().toLowerCase();
+  if (!host) return true;
+  if (cleanProject) {
+    return host !== `${cleanProject}.firebaseapp.com` && host !== `${cleanProject}.web.app`;
+  }
+  return !host.endsWith('.firebaseapp.com') && !host.endsWith('.web.app');
+}
+
 export function getOrInitAuth(config?: Partial<FirebaseConfigEntity>): Auth | null {
   const { app } = getOrInitFirestore(config);
   if (!app) return null;
@@ -148,6 +165,40 @@ export function getOrInitAuth(config?: Partial<FirebaseConfigEntity>): Auth | nu
   } catch (err) {
     console.warn('Failed to initialize Firebase Auth:', err);
     return null;
+  }
+}
+
+/**
+ * Proactively initializes Firebase Auth's `browserPopupRedirectResolver` (`gapi.iframes` + `__/auth/iframe`)
+ * before the user clicks the Google button. On desktop browsers & PWAs Firebase does not init proactively,
+ * so without prewarming, `signInWithPopup` burns user-activation awaiting `apis.google.com` + `iframe.ping()`
+ * and gets blocked (`auth/popup-blocked`).
+ */
+export function prewarmGoogleAuth(config?: Partial<FirebaseConfigEntity>): void {
+  if (typeof window === 'undefined') return;
+  const projectId = config?.projectId?.trim() || '';
+  const apiKey = config?.apiKey?.trim() || '';
+  if (!projectId || !apiKey) return;
+
+  const key = `${projectId}::${apiKey.slice(-6)}`;
+  if (lastPrewarmedKey === key) return;
+
+  const auth = getOrInitAuth(config);
+  if (!auth) return;
+
+  lastPrewarmedKey = key;
+  try {
+    const internalAuth = auth as unknown as {
+      _popupRedirectResolver?: { _initialize?: (a: Auth) => Promise<unknown> };
+    };
+    const initFn = internalAuth._popupRedirectResolver?._initialize;
+    if (typeof initFn === 'function') {
+      void Promise.resolve(initFn.call(internalAuth._popupRedirectResolver, auth)).catch(() => {
+        if (lastPrewarmedKey === key) lastPrewarmedKey = '';
+      });
+    }
+  } catch {
+    if (lastPrewarmedKey === key) lastPrewarmedKey = '';
   }
 }
 
@@ -197,9 +248,19 @@ function mapFirebaseAuthError(err: any, language: 'fr' | 'en' = 'fr'): string {
         ? `Demande de connexion Google interrompue. Veuillez réessayer.`
         : `Google sign-in request was interrupted. Please try again.`;
     case 'auth/popup-blocked':
+      if (env.isStandalonePwa) {
+        return isFr
+          ? `Popup Google bloquée dans cette PWA installée (auth/popup-blocked). Autorisez les popups pour ce site puis réessayez, ou ouvrez l’application dans un onglet navigateur.`
+          : `Google popup was blocked in this installed PWA (auth/popup-blocked). Allow popups for this site and retry, or open the app in a browser tab.`;
+      }
+      if (env.isInIframe) {
+        return isFr
+          ? `Popup Google bloquée dans cet aperçu intégré (auth/popup-blocked). Ouvrez l’application dans un onglet navigateur.`
+          : `Google popup was blocked inside this embedded frame (auth/popup-blocked). Open the app in a browser tab.`;
+      }
       return isFr
-        ? `Popup Google bloquée par le navigateur. Autorisez les popups ou utilisez « Connexion par redirection ».`
-        : `Google popup was blocked by the browser. Allow popups or use "Sign in via Redirect".`;
+        ? `Popup Google bloquée par le navigateur (auth/popup-blocked). Autorisez les popups pour ${hostname || 'ce site'} puis cliquez à nouveau sur « Continuer avec Google ».`
+        : `Google popup was blocked by the browser (auth/popup-blocked). Allow popups for ${hostname || 'this site'} and click "Continue with Google" again.`;
     case 'auth/popup-timeout':
       if (env.isInIframe) {
         return withCspContext(
@@ -211,14 +272,14 @@ function mapFirebaseAuthError(err: any, language: 'fr' | 'en' = 'fr'): string {
       if (env.isStandalonePwa) {
         return withCspContext(
           isFr
-            ? `La fenêtre popup Google ne répond pas dans cette PWA installée (45s). Appuyez sur « Connexion par redirection » ci-dessous, ou ouvrez l’application dans votre navigateur.`
-            : `Google OAuth popup did not respond in this installed PWA (45s). Tap "Sign in via Redirect" below, or open the app in your browser.`
+            ? `La fenêtre popup Google ne répond pas dans cette PWA installée (45s). Ouvrez l’application dans un onglet navigateur pour finaliser la connexion Google.`
+            : `Google OAuth popup did not respond in this installed PWA (45s). Open the app in a browser tab to complete Google sign-in.`
         );
       }
       return withCspContext(
         isFr
-          ? `Délai dépassé (45s) en attente de la fenêtre Google OAuth. Essayez « Connexion par redirection » ou vérifiez votre bloqueur de popups.`
-          : `Timed out (45s) waiting for Google OAuth popup. Try "Sign in via Redirect" or check popup blockers.`
+          ? `Délai dépassé (45s) en attente de la fenêtre Google OAuth. Vérifiez votre bloqueur de popups ou autorisez les fenêtres contextuelles pour ce site.`
+          : `Timed out (45s) waiting for Google OAuth popup. Check your popup blocker or allow popups for this site.`
       );
     case 'auth/internal-error':
       return withCspContext(
@@ -506,15 +567,14 @@ export async function signInWithGoogle(
     recordAuthTrace(`Erreur Google OAuth (${err?.code || 'error'}): ${err?.message || String(err)}`, attemptId);
 
     if (err?.code === 'auth/popup-blocked') {
-      if (env.isInIframe) {
+      const crossOrigin = isCrossOriginAuthDomain(config?.projectId);
+      if (env.isInIframe || crossOrigin) {
+        // Never auto-redirect on cross-origin static hosts (e.g. *.github.io) or iframes:
+        // third-party storage partitioning makes getRedirectResult(auth) return null.
         finishAuthAttempt(attemptId);
         return {
           success: false,
-          error: withCspContext(
-            isFr
-              ? 'La fenêtre Google OAuth a été bloquée par le navigateur (auth/popup-blocked). Autorisez les popups pour ce site ou ouvrez l’application dans un nouvel onglet (en dehors de l’aperçu intégré).'
-              : 'Google OAuth popup was blocked by the browser (auth/popup-blocked). Allow popups for this site or open the app in a new browser tab.'
-          )
+          error: mapFirebaseAuthError(err, lang)
         };
       }
       try {
@@ -651,13 +711,18 @@ export function resolvePendingRedirectOnce(
         }
       }
 
+      const env = detectAuthEnvironment();
+      const crossOrigin = isCrossOriginAuthDomain(pendingByob.projectId);
       return {
         user: null,
         pendingByob,
-        error:
-          language === 'fr'
-            ? 'La redirection Google OAuth est revenue sans session active (stockage tiers partitionné ou cookies bloqués). Autorisez les popups ou ouvrez l’application dans un onglet navigateur.'
-            : 'Google OAuth redirect returned without an active session (partitioned third-party storage or blocked cookies). Allow popups or open the app in a browser tab.'
+        error: crossOrigin
+          ? language === 'fr'
+            ? `La redirection Google OAuth est revenue sans session active : le stockage tiers est partitionné entre « ${env.hostname || 'ce site'} » et « ${pendingByob.projectId}.firebaseapp.com ». Utilisez le bouton « Continuer avec Google » (popup)${env.isStandalonePwa ? ' ou ouvrez l’application dans un onglet navigateur' : ''}.`
+            : `Google OAuth redirect returned without an active session: third-party storage is partitioned between "${env.hostname || 'this origin'}" and "${pendingByob.projectId}.firebaseapp.com". Use the primary "Continue with Google" popup button${env.isStandalonePwa ? ' or open the app in a browser tab' : ''}.`
+          : language === 'fr'
+          ? 'La redirection Google OAuth est revenue sans session active (stockage tiers partitionné ou cookies bloqués). Autorisez les popups ou ouvrez l’application dans un onglet navigateur.'
+          : 'Google OAuth redirect returned without an active session (partitioned third-party storage or blocked cookies). Allow popups or open the app in a browser tab.'
       };
     } finally {
       try {
@@ -672,10 +737,19 @@ export function resolvePendingRedirectOnce(
 }
 
 export async function awaitPendingRedirectResolution(): Promise<RedirectResolutionResult | null> {
-  if (!inFlightRedirectPromise) return null;
+  const pending = inFlightRedirectPromise;
+  if (!pending) return null;
   try {
-    return await inFlightRedirectPromise;
+    const res = await pending;
+    // Clear one-shot failed redirect promise so subsequent unlocks/retries don't replay stale redirect errors
+    if (res && !res.user && inFlightRedirectPromise === pending) {
+      inFlightRedirectPromise = null;
+    }
+    return res;
   } catch {
+    if (inFlightRedirectPromise === pending) {
+      inFlightRedirectPromise = null;
+    }
     return null;
   }
 }

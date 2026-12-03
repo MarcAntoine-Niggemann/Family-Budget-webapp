@@ -74,8 +74,10 @@ import {
 import {
   AuthUserInfo,
   awaitPendingRedirectResolution,
+  clearPendingByobConfig,
   consumeCachedRedirectUser,
   getOrInitAuth,
+  prewarmGoogleAuth,
   resolvePendingRedirectOnce,
   signInWithGoogle,
   signOutGoogle,
@@ -525,11 +527,13 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     resolvePendingRedirectOnce(language).then(res => {
       if (!res.pendingByob) return;
       if (res.error) {
-        setSyncState(prev => ({
-          ...prev,
-          lastSyncStatus: 'ERROR',
-          lastSyncMessage: res.error
-        }));
+        if (!hasEncryptedByobConfig()) {
+          setSyncState(prev => ({
+            ...prev,
+            lastSyncStatus: 'ERROR',
+            lastSyncMessage: res.error
+          }));
+        }
         showToast(res.error);
         return;
       }
@@ -557,6 +561,12 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setAuthInitialized(true);
       return;
     }
+
+    prewarmGoogleAuth({
+      projectId: activeProjectId,
+      apiKey: activeApiKey,
+      applicationId: activeAppId
+    });
 
     setAuthInitialized(false);
     const unsub = subscribeToAuth(
@@ -2521,7 +2531,11 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
       }
 
+      // Pre-warm Google OAuth iframe/gapi in background before user clicks Step 2 button
+      prewarmGoogleAuth(decryptedByob);
+
       if (redirectRes?.error) {
+        clearPendingByobConfig();
         recordAuthTrace(`Échec retour redirection Google: ${redirectRes.error}`);
         return {
           success: false,
@@ -2737,6 +2751,9 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     options?: { resetLocalData?: boolean; method?: 'auto' | 'popup' | 'redirect' }
   ): Promise<VaultActionResult> => {
     const { attemptId, signal } = beginAuthAttempt('1/4 · Dérivation des clés AES-256-GCM locales...');
+    setSyncState(prev =>
+      prev.lastSyncStatus === 'ERROR' ? { ...prev, lastSyncStatus: 'IDLE', lastSyncMessage: undefined } : prev
+    );
     try {
       const hasPrf = Boolean(protection.biometricCredId && protection.prfSecret && protection.prfSalt);
       const cleanPin = protection.pin?.trim() || '';
@@ -2903,6 +2920,9 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     options?: { method?: 'auto' | 'popup' | 'redirect' }
   ): Promise<VaultActionResult> => {
     const { attemptId, signal } = beginAuthAttempt('1/3 · Préparation de la session Google OAuth...');
+    setSyncState(prev =>
+      prev.lastSyncStatus === 'ERROR' ? { ...prev, lastSyncStatus: 'IDLE', lastSyncMessage: undefined } : prev
+    );
     try {
       const dek = activeDekRef.current;
       if (!isVaultUnlocked || !dek) {
@@ -2937,6 +2957,14 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       const isSameProject = savedByobConfig?.projectId?.trim() === targetByob.projectId;
+      const hasConfigChanged =
+        Boolean(overrideByob) &&
+        (!savedByobConfig ||
+          targetByob.projectId !== savedByobConfig.projectId ||
+          targetByob.apiKey !== savedByobConfig.apiKey ||
+          (targetByob.applicationId || '') !== (savedByobConfig.applicationId || '') ||
+          targetByob.familyName !== savedByobConfig.familyName);
+
       const explicitVaultRenameOutbox: SyncOutboxEntity[] =
         overrideByob &&
         isSameProject &&
@@ -2953,7 +2981,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               }
             ]
           : [];
-      if (overrideByob) {
+      if (hasConfigChanged) {
         recordAuthTrace('1/3 · Mise à jour de la config BYOB chiffrée...', attemptId);
         await saveEncryptedByobConfig(targetByob, dek);
         setSavedByobConfig(targetByob);
@@ -2963,27 +2991,11 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return { success: false, cancelled: true, vaultUnlocked: true };
       }
 
-      recordAuthTrace(`2/3 · Vérification de l’état Firebase Auth (${targetByob.projectId})...`, attemptId);
-      const redirectRes = await awaitPendingRedirectResolution();
-      const cachedRedirect = consumeCachedRedirectUser();
-
+      // Check existing Firebase session synchronously (authStateReady already ran in finalizeLocalUnlock)
+      // so we do NOT consume browser user-gesture activation before signInWithPopup().
       const auth = getOrInitAuth(targetByob);
-      if (auth) {
-        try {
-          await Promise.race([
-            auth.authStateReady(),
-            new Promise<void>(resolve => setTimeout(resolve, 5000))
-          ]);
-        } catch {
-          // Ignore
-        }
-      }
-
-      if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
-        return { success: false, cancelled: true, vaultUnlocked: true };
-      }
-
       const existingUser = auth?.currentUser;
+      const cachedRedirect = isSameProject ? consumeCachedRedirectUser() : null;
       const resolvedExistingUser: AuthUserInfo | null =
         existingUser && existingUser.email && existingUser.emailVerified && isSameProject
           ? {
@@ -2993,8 +3005,8 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               photoURL: existingUser.photoURL,
               emailVerified: existingUser.emailVerified
             }
-          : isSameProject
-          ? cachedRedirect || (redirectRes?.user?.email && redirectRes.user.emailVerified ? redirectRes.user : null)
+          : cachedRedirect && cachedRedirect.email && cachedRedirect.emailVerified
+          ? cachedRedirect
           : null;
 
       if (resolvedExistingUser && resolvedExistingUser.email && resolvedExistingUser.emailVerified) {
@@ -3374,6 +3386,9 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }> => {
     const { attemptId, signal } = beginAuthAttempt(
       language === 'fr' ? 'Connexion Google OAuth...' : 'Google OAuth Sign-In...'
+    );
+    setSyncState(prev =>
+      prev.lastSyncStatus === 'ERROR' ? { ...prev, lastSyncStatus: 'IDLE', lastSyncMessage: undefined } : prev
     );
     try {
       if (!isVaultUnlocked || !activeDekRef.current) {

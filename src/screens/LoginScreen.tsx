@@ -35,6 +35,7 @@ import {
   getAuthDiagnosticsSnapshot,
   subscribeAuthDiagnostics
 } from '../utils/authDiagnostics';
+import { isCrossOriginAuthDomain, prewarmGoogleAuth } from '../services/firebaseAuthService';
 
 export const LoginScreen: React.FC = () => {
   const {
@@ -161,7 +162,10 @@ export const LoginScreen: React.FC = () => {
             if (res.needsPinForDecrypt) {
               setShowPinUnlock(true);
               setNoticeMsg(res.error);
-            } else if (res.needsGoogleAuth) {
+            } else if (
+              res.needsGoogleAuth &&
+              (res.error.startsWith('Coffre déchiffré') || res.error.startsWith('Vault decrypted'))
+            ) {
               setNoticeMsg(res.error);
             } else {
               setErrorMsg(res.error);
@@ -236,6 +240,21 @@ export const LoginScreen: React.FC = () => {
     }
   }, [errorMsg]);
 
+  // Pre-warm Google OAuth iframe only when unlocked or actively editing SETUP form (never while vault is locked)
+  useEffect(() => {
+    if (!isVaultUnlocked && viewMode !== 'SETUP') return;
+    const pId = projectId.trim();
+    const key = apiKey.trim();
+    const appId = applicationId.trim();
+    if (!validateFirebaseConfigFields({ projectId: pId, apiKey: key, applicationId: appId }).valid) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      prewarmGoogleAuth({ projectId: pId, apiKey: key, applicationId: appId });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [isVaultUnlocked, viewMode, projectId, apiKey, applicationId]);
+
   const currentHostname = typeof window !== 'undefined' ? window.location.hostname : '';
 
   const isRulesRelatedError = (msg: string | null) => {
@@ -285,7 +304,10 @@ export const LoginScreen: React.FC = () => {
         return;
       }
       if (!res.success && res.error) {
-        if (res.needsGoogleAuth) {
+        if (
+          res.needsGoogleAuth &&
+          (res.error.startsWith('Coffre déchiffré') || res.error.startsWith('Vault decrypted'))
+        ) {
           setNoticeMsg(res.error);
         } else {
           setErrorMsg(res.error);
@@ -309,7 +331,10 @@ export const LoginScreen: React.FC = () => {
       const res = await unlockVaultWithPin(unlockPin);
       setUnlockPin('');
       if (!res.success && res.error) {
-        if (res.needsGoogleAuth) {
+        if (
+          res.needsGoogleAuth &&
+          (res.error.startsWith('Coffre déchiffré') || res.error.startsWith('Vault decrypted'))
+        ) {
           setNoticeMsg(res.error);
         } else {
           setErrorMsg(res.error);
@@ -645,8 +670,12 @@ export const LoginScreen: React.FC = () => {
       setupPin.trim() === setupPinConfirm.trim());
 
   const env = diagSnapshot.environment;
+  const activeProjectForAuth = (projectId || savedByobConfig?.projectId || '').trim();
+  const crossOriginHost = isCrossOriginAuthDomain(activeProjectForAuth);
   const showRedirectFallbackInProgress =
-    !env.isInIframe && (env.isStandalonePwa || diagSnapshot.isStalled || elapsedSeconds >= 8);
+    !env.isInIframe && !crossOriginHost && (env.isStandalonePwa || diagSnapshot.isStalled || elapsedSeconds >= 8);
+  const showOpenTabFallback =
+    env.isInIframe || (env.isStandalonePwa && (crossOriginHost || diagSnapshot.isStalled || elapsedSeconds >= 8));
   const currentTabUrl = typeof window !== 'undefined' ? window.location.href : '';
 
   const renderLiveProgressPanel = (onTriggerRedirect: () => void) => {
@@ -697,9 +726,13 @@ export const LoginScreen: React.FC = () => {
               ? isFr
                 ? 'La fenêtre Google tarde à répondre dans cet aperçu intégré. Ouvrez l’application dans un nouvel onglet pour vous connecter directement.'
                 : 'Google sign-in is taking longer inside this embedded frame. Open the app in a dedicated browser tab to sign in directly.'
+              : env.isStandalonePwa && crossOriginHost
+              ? isFr
+                ? 'La fenêtre Google tarde à répondre dans la PWA installée. Ouvrez l’application dans un onglet navigateur pour vous connecter avec Google puis revenez ici.'
+                : 'Google popup is slow to respond in the installed PWA. Open the app in a browser tab to sign in with Google, then return here.'
               : isFr
-              ? 'La fenêtre popup tarde à répondre (fréquent sur PWA installée). Vous pouvez basculer vers la connexion par redirection.'
-              : 'The popup is taking longer than usual (common in installed PWAs). You can switch to redirect sign-in below.'}
+              ? 'La fenêtre popup tarde à répondre. Vous pouvez basculer vers la connexion par redirection ou ouvrir dans un onglet.'
+              : 'The popup is taking longer than usual. You can switch to redirect sign-in or open in a browser tab.'}
           </p>
         )}
 
@@ -724,7 +757,7 @@ export const LoginScreen: React.FC = () => {
             </button>
           )}
 
-          {env.isInIframe && currentTabUrl && (
+          {showOpenTabFallback && currentTabUrl && (
             <a
               href={currentTabUrl}
               target="_blank"
@@ -979,7 +1012,7 @@ export const LoginScreen: React.FC = () => {
                     )}
                   </button>
 
-                  {!isLoading && !env.isInIframe && (
+                  {!isLoading && !env.isInIframe && !crossOriginHost && (
                     <button
                       type="button"
                       onClick={() => handleUnlockedGoogleContinue('redirect')}
@@ -987,18 +1020,12 @@ export const LoginScreen: React.FC = () => {
                     >
                       <ExternalLink className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
                       <span>
-                        {env.isStandalonePwa
-                          ? isFr
-                            ? 'Connexion par redirection (recommandé en PWA)'
-                            : 'Sign in via Redirect (PWA fallback)'
-                          : isFr
-                          ? 'Ou utiliser la redirection Google'
-                          : 'Or sign in via Google Redirect'}
+                        {isFr ? 'Ou utiliser la redirection Google' : 'Or sign in via Google Redirect'}
                       </span>
                     </button>
                   )}
 
-                  {!isLoading && env.isInIframe && currentTabUrl && (
+                  {!isLoading && (env.isInIframe || env.isStandalonePwa) && currentTabUrl && (
                     <a
                       href={currentTabUrl}
                       target="_blank"
@@ -1007,7 +1034,13 @@ export const LoginScreen: React.FC = () => {
                     >
                       <ExternalLink className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
                       <span>
-                        {isFr ? 'Ouvrir dans un onglet navigateur (hors aperçu)' : 'Open in Browser Tab (iframe fallback)'}
+                        {env.isInIframe
+                          ? isFr
+                            ? 'Ouvrir dans un onglet navigateur (hors aperçu)'
+                            : 'Open in Browser Tab (iframe fallback)'
+                          : isFr
+                          ? 'Ouvrir dans un onglet navigateur (secours PWA)'
+                          : 'Open in Browser Tab (PWA fallback)'}
                       </span>
                     </a>
                   )}
@@ -1642,7 +1675,7 @@ export const LoginScreen: React.FC = () => {
                     )}
                   </button>
 
-                  {!isLoading && !env.isInIframe && (env.isStandalonePwa || Boolean(errorMsg)) && (
+                  {!isLoading && !env.isInIframe && !crossOriginHost && Boolean(errorMsg) && (
                     <button
                       type="button"
                       onClick={() => void runByobConnect('redirect')}
@@ -1650,14 +1683,12 @@ export const LoginScreen: React.FC = () => {
                     >
                       <ExternalLink className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
                       <span>
-                        {isFr
-                          ? 'Connexion par redirection Google (recommandé en PWA)'
-                          : 'Sign in via Google Redirect (PWA fallback)'}
+                        {isFr ? 'Connexion par redirection Google' : 'Sign in via Google Redirect'}
                       </span>
                     </button>
                   )}
 
-                  {!isLoading && env.isInIframe && currentTabUrl && (
+                  {!isLoading && (env.isInIframe || env.isStandalonePwa) && currentTabUrl && (
                     <a
                       href={currentTabUrl}
                       target="_blank"
@@ -1666,7 +1697,13 @@ export const LoginScreen: React.FC = () => {
                     >
                       <ExternalLink className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
                       <span>
-                        {isFr ? 'Ouvrir dans un onglet navigateur (hors aperçu)' : 'Open in Browser Tab (iframe fallback)'}
+                        {env.isInIframe
+                          ? isFr
+                            ? 'Ouvrir dans un onglet navigateur (hors aperçu)'
+                            : 'Open in Browser Tab (iframe fallback)'
+                          : isFr
+                          ? 'Ouvrir dans un onglet navigateur (secours PWA)'
+                          : 'Open in Browser Tab (PWA fallback)'}
                       </span>
                     </a>
                   )}
