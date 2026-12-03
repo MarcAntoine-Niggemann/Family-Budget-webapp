@@ -195,14 +195,14 @@ export const LoginScreen: React.FC = () => {
     const syncDiag = () => {
       const snap = getAuthDiagnosticsSnapshot();
       setDiagSnapshot(snap);
-      if (snap.cspViolations.length > 0) {
+      if (isLoading && snap.cspViolations.length > 0) {
         const latest = snap.cspViolations[snap.cspViolations.length - 1];
         setErrorMsg(prev => {
           const cspLine = `Blocage CSP [${latest.directive}] : ${latest.blockedURI}`;
           if (prev && prev.includes(latest.blockedURI)) return prev;
           return prev ? `${prev}\n${cspLine}` : cspLine;
         });
-      } else if (snap.runtimeErrors.length > 0) {
+      } else if (isLoading && snap.runtimeErrors.length > 0) {
         const latestErr = snap.runtimeErrors[snap.runtimeErrors.length - 1];
         setErrorMsg(prev => prev || latestErr);
       }

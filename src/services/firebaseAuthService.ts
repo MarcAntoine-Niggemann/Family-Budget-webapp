@@ -19,14 +19,13 @@ import {
   isCurrentAuthAttempt,
   markAuthStalled,
   recordAuthTrace,
-  setAuthAttemptFlow,
-  subscribeAuthDiagnostics
+  setAuthAttemptFlow
 } from '../utils/authDiagnostics';
 
 const PENDING_BYOB_STORAGE_KEY = 'fbv_pending_byob_config';
 const POPUP_STALL_NOTICE_MS = 8_000;
 const GAPI_LOAD_TIMEOUT_MS = 20_000;
-const POPUP_HARD_TIMEOUT_MS = 45_000;
+const POPUP_HARD_TIMEOUT_MS = 120_000;
 
 export interface AuthUserInfo {
   uid: string;
@@ -50,6 +49,7 @@ export interface SignInGoogleOptions {
   signal?: AbortSignal;
   language?: 'fr' | 'en';
   onSlowPopup?: () => void;
+  onBeforeRedirect?: () => Promise<void> | void;
 }
 
 export interface RedirectResolutionResult {
@@ -60,7 +60,7 @@ export interface RedirectResolutionResult {
 
 let inFlightRedirectPromise: Promise<RedirectResolutionResult> | null = null;
 let cachedRedirectUser: AuthUserInfo | null = null;
-let lastPrewarmedKey = '';
+const prewarmedAuthInstances = new WeakSet<Auth>();
 
 function parsePendingByobPayload(raw: string | null): PendingByobPayload | null {
   if (!raw) return null;
@@ -180,13 +180,10 @@ export function prewarmGoogleAuth(config?: Partial<FirebaseConfigEntity>): void 
   const apiKey = config?.apiKey?.trim() || '';
   if (!projectId || !apiKey) return;
 
-  const key = `${projectId}::${apiKey.slice(-6)}`;
-  if (lastPrewarmedKey === key) return;
-
   const auth = getOrInitAuth(config);
-  if (!auth) return;
+  if (!auth || prewarmedAuthInstances.has(auth)) return;
 
-  lastPrewarmedKey = key;
+  prewarmedAuthInstances.add(auth);
   try {
     const internalAuth = auth as unknown as {
       _popupRedirectResolver?: { _initialize?: (a: Auth) => Promise<unknown> };
@@ -194,12 +191,48 @@ export function prewarmGoogleAuth(config?: Partial<FirebaseConfigEntity>): void 
     const initFn = internalAuth._popupRedirectResolver?._initialize;
     if (typeof initFn === 'function') {
       void Promise.resolve(initFn.call(internalAuth._popupRedirectResolver, auth)).catch(() => {
-        if (lastPrewarmedKey === key) lastPrewarmedKey = '';
+        prewarmedAuthInstances.delete(auth);
       });
     }
   } catch {
-    if (lastPrewarmedKey === key) lastPrewarmedKey = '';
+    prewarmedAuthInstances.delete(auth);
   }
+}
+
+/**
+ * Refreshes Firebase Auth state from IndexedDB persistence (e.g. when returning to a Standalone PWA
+ * after signing in with Google in a dedicated browser tab).
+ */
+export async function refreshAuthSessionFromStorage(
+  config?: Partial<FirebaseConfigEntity>
+): Promise<AuthUserInfo | null> {
+  const auth = getOrInitAuth(config);
+  if (!auth) return null;
+
+  try {
+    const internalAuth = auth as unknown as { _onStorageEvent?: () => Promise<void> };
+    if (typeof internalAuth._onStorageEvent === 'function') {
+      await internalAuth._onStorageEvent();
+    }
+    await Promise.race([
+      auth.authStateReady(),
+      new Promise<void>(resolve => setTimeout(resolve, 2500))
+    ]);
+  } catch {
+    // Ignore storage sync refresh errors
+  }
+
+  const fbUser = auth.currentUser;
+  if (fbUser && fbUser.email && fbUser.emailVerified) {
+    return {
+      uid: fbUser.uid,
+      email: fbUser.email,
+      displayName: fbUser.displayName,
+      photoURL: fbUser.photoURL,
+      emailVerified: fbUser.emailVerified
+    };
+  }
+  return null;
 }
 
 function withCspContext(message: string): string {
@@ -265,21 +298,21 @@ function mapFirebaseAuthError(err: any, language: 'fr' | 'en' = 'fr'): string {
       if (env.isInIframe) {
         return withCspContext(
           isFr
-            ? `La fenêtre Google OAuth n’a pas répondu dans le délai imparti (45s) depuis cet aperçu intégré. Ouvrez l’application dans un nouvel onglet dédié.`
-            : `Google OAuth popup timed out (45s) inside this embedded frame. Open the app in a dedicated browser tab.`
+            ? `La fenêtre Google OAuth n’a pas répondu dans le délai imparti (120s) depuis cet aperçu intégré. Ouvrez l’application dans un nouvel onglet dédié.`
+            : `Google OAuth popup timed out (120s) inside this embedded frame. Open the app in a dedicated browser tab.`
         );
       }
       if (env.isStandalonePwa) {
         return withCspContext(
           isFr
-            ? `La fenêtre popup Google ne répond pas dans cette PWA installée (45s). Ouvrez l’application dans un onglet navigateur pour finaliser la connexion Google.`
-            : `Google OAuth popup did not respond in this installed PWA (45s). Open the app in a browser tab to complete Google sign-in.`
+            ? `La fenêtre popup Google ne répond pas dans cette PWA installée (120s). Ouvrez l’application dans un onglet navigateur pour finaliser la connexion Google.`
+            : `Google OAuth popup did not respond in this installed PWA (120s). Open the app in a browser tab to complete Google sign-in.`
         );
       }
       return withCspContext(
         isFr
-          ? `Délai dépassé (45s) en attente de la fenêtre Google OAuth. Vérifiez votre bloqueur de popups ou autorisez les fenêtres contextuelles pour ce site.`
-          : `Timed out (45s) waiting for Google OAuth popup. Check your popup blocker or allow popups for this site.`
+          ? `Délai dépassé (120s) en attente de la fenêtre Google OAuth. Vérifiez votre bloqueur de popups ou autorisez les fenêtres contextuelles pour ce site.`
+          : `Timed out (120s) waiting for Google OAuth popup. Check your popup blocker or allow popups for this site.`
       );
     case 'auth/internal-error':
       return withCspContext(
@@ -417,6 +450,7 @@ export async function signInWithGoogle(
       attemptId
     );
     try {
+      await options?.onBeforeRedirect?.();
       await signInWithRedirect(auth, provider);
       return {
         success: false,
@@ -464,16 +498,6 @@ export async function signInWithGoogle(
         cleanups.push(() => options.signal?.removeEventListener('abort', onAbort));
       }
 
-      const unsubDiag = subscribeAuthDiagnostics(() => {
-        if (!isCurrentAuthAttempt(attemptId)) return;
-        const csp = formatCspSummary();
-        if (csp) {
-          recordAuthTrace('Interruption suite au blocage CSP détecté', attemptId);
-          reject(new Error(csp));
-        }
-      });
-      cleanups.push(unsubDiag);
-
       const stallTimer = setTimeout(() => {
         if (!isCurrentAuthAttempt(attemptId)) return;
         markAuthStalled(attemptId);
@@ -507,7 +531,7 @@ export async function signInWithGoogle(
 
       const hardTimer = setTimeout(() => {
         if (!isCurrentAuthAttempt(attemptId)) return;
-        recordAuthTrace('Délai popup dépassé (45s) — aucune réponse OAuth reçue', attemptId);
+        recordAuthTrace('Délai popup dépassé (120s) — aucune réponse OAuth reçue', attemptId);
         const timeoutErr: any = new Error('Google popup sign-in timed out');
         timeoutErr.code = 'auth/popup-timeout';
         reject(timeoutErr);
@@ -583,6 +607,7 @@ export async function signInWithGoogle(
         }
         setAuthAttemptFlow('redirect', attemptId);
         recordAuthTrace('Popup bloquée — bascule vers signInWithRedirect...', attemptId);
+        await options?.onBeforeRedirect?.();
         await signInWithRedirect(auth, provider);
         return {
           success: false,

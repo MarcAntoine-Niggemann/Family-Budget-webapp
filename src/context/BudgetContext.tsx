@@ -78,6 +78,7 @@ import {
   consumeCachedRedirectUser,
   getOrInitAuth,
   prewarmGoogleAuth,
+  refreshAuthSessionFromStorage,
   resolvePendingRedirectOnce,
   signInWithGoogle,
   signOutGoogle,
@@ -569,8 +570,9 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
 
     setAuthInitialized(false);
+    const authConfig = { projectId: activeProjectId, apiKey: activeApiKey, applicationId: activeAppId };
     const unsub = subscribeToAuth(
-      { projectId: activeProjectId, apiKey: activeApiKey, applicationId: activeAppId },
+      authConfig,
       user => {
         setFirebaseUser(user);
         setAuthInitialized(true);
@@ -595,9 +597,22 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     );
 
-    return () => unsub();
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!sessionMode) {
+        void refreshAuthSessionFromStorage(authConfig);
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    return () => {
+      unsub();
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isVaultUnlocked, config.projectId, config.apiKey, config.applicationId, savedByobConfig?.projectId, savedByobConfig?.apiKey]);
+  }, [isVaultUnlocked, sessionMode, config.projectId, config.apiKey, config.applicationId, savedByobConfig?.projectId, savedByobConfig?.apiKey]);
 
   // Auto-sync pending mutations to Firestore when in FIRESTORE mode
   useEffect(() => {
@@ -2523,6 +2538,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (resolvedUser && resolvedUser.email && resolvedUser.emailVerified) {
         recordAuthTrace(`Session Firebase active trouvée (${resolvedUser.email}) — synchronisation Firestore...`);
         const syncRes = await completeByobSetupWithUser(decryptedByob, resolvedUser, false, dek);
+        finishAuthAttempt();
         return {
           success: syncRes.success,
           vaultUnlocked: true,
@@ -2537,6 +2553,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (redirectRes?.error) {
         clearPendingByobConfig();
         recordAuthTrace(`Échec retour redirection Google: ${redirectRes.error}`);
+        finishAuthAttempt();
         return {
           success: false,
           vaultUnlocked: true,
@@ -2547,6 +2564,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       recordAuthTrace('Coffre déverrouillé — authentification Google requise');
+      finishAuthAttempt();
       return {
         success: false,
         vaultUnlocked: true,
@@ -2563,6 +2581,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           ? 'Erreur lors du déverrouillage local du coffre : '
           : 'Error while finalizing local vault unlock: ') + (err?.message || String(err));
       recordAuthTrace(`Erreur finalizeLocalUnlock: ${err?.message || String(err)}`);
+      finishAuthAttempt();
       console.error('finalizeLocalUnlock error:', err);
       return { success: false, error: errMsg };
     }
@@ -2750,7 +2769,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     protection: VaultProtectionInput,
     options?: { resetLocalData?: boolean; method?: 'auto' | 'popup' | 'redirect' }
   ): Promise<VaultActionResult> => {
-    const { attemptId, signal } = beginAuthAttempt('1/4 · Dérivation des clés AES-256-GCM locales...');
+    const { attemptId, signal } = beginAuthAttempt('1/4 · Préparation de l’authentification Google...');
     setSyncState(prev =>
       prev.lastSyncStatus === 'ERROR' ? { ...prev, lastSyncStatus: 'IDLE', lastSyncMessage: undefined } : prev
     );
@@ -2777,60 +2796,66 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         familyName: byob.familyName?.trim() || 'Private Family Vault'
       };
 
-      const rawDek = generateRawDek();
-      let dek: CryptoKey;
-      const meta: VaultLockMeta = {
-        v: 3,
-        encryptionMode: hasPrf && hasPin ? 'HYBRID' : hasPrf ? 'WEBAUTHN_PRF' : 'PIN_WRAPPED',
-        kdfIterations: hasPin ? PBKDF2_ITERATIONS : undefined,
-        credentialId: protection.biometricCredId,
-        updatedAt: Date.now()
-      };
-
-      try {
-        if (hasPrf && protection.prfSecret && protection.prfSalt) {
-          recordAuthTrace('1/4 · Dérivation HKDF depuis WebAuthn PRF...', attemptId);
-          const hkdfSalt = generateRandomBytes(16);
-          const kekPrf = await deriveKekFromPrfSecret(protection.prfSecret, hkdfSalt);
-          meta.prfSaltBase64 = uint8ToBase64(protection.prfSalt);
-          meta.hkdfSaltBase64 = uint8ToBase64(hkdfSalt);
-          meta.wrappedDekPrf = await wrapDekWithKek(rawDek, kekPrf);
-        }
-
-        if (hasPin) {
-          recordAuthTrace(`1/4 · Dérivation PBKDF2 (${PBKDF2_ITERATIONS.toLocaleString()} itérations)...`, attemptId);
-          const pinSalt = generateRandomBytes(16);
-          const kekPin = await deriveKekFromPin(cleanPin, pinSalt, PBKDF2_ITERATIONS);
-          meta.pinSaltBase64 = uint8ToBase64(pinSalt);
-          meta.wrappedDekPin = await wrapDekWithKek(rawDek, kekPin);
-        }
-
-        dek = await importDekFromRaw(rawDek, false);
-      } finally {
-        rawDek.fill(0);
-      }
-
-      if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
-        return { success: false, cancelled: true };
-      }
-
-      recordAuthTrace('2/4 · Sauvegarde chiffrée du coffre dans localStorage...', attemptId);
-      saveVaultLockMeta(meta);
-      setVaultLockMeta(meta);
-      await saveEncryptedByobConfig(cleanByob, dek);
-
-      resetPinBackoff();
-      activeDekRef.current = dek;
-      setSavedByobConfig(cleanByob);
-      setHasSavedVault(true);
-      setIsVaultUnlocked(true);
-      setLegacyPlaintextConfig(null);
-      setLegacyV2VaultDetected(false);
-
       const isSameProject = savedByobConfig?.projectId?.trim() === cleanByob.projectId;
       const shouldReset = options?.resetLocalData !== undefined ? options.resetLocalData : !isSameProject;
 
-      recordAuthTrace('3/4 · Demande d’authentification Google OAuth...', attemptId);
+      let persistedDek: CryptoKey | null = null;
+      const persistProtectedVault = async (): Promise<CryptoKey> => {
+        if (persistedDek) return persistedDek;
+
+        recordAuthTrace('2/4 · Dérivation des clés AES-256-GCM locales...', attemptId);
+        const rawDek = generateRawDek();
+        let dek: CryptoKey;
+        const meta: VaultLockMeta = {
+          v: 3,
+          encryptionMode: hasPrf && hasPin ? 'HYBRID' : hasPrf ? 'WEBAUTHN_PRF' : 'PIN_WRAPPED',
+          kdfIterations: hasPin ? PBKDF2_ITERATIONS : undefined,
+          credentialId: protection.biometricCredId,
+          updatedAt: Date.now()
+        };
+
+        try {
+          if (hasPrf && protection.prfSecret && protection.prfSalt) {
+            recordAuthTrace('2/4 · Dérivation HKDF depuis WebAuthn PRF...', attemptId);
+            const hkdfSalt = generateRandomBytes(16);
+            const kekPrf = await deriveKekFromPrfSecret(protection.prfSecret, hkdfSalt);
+            meta.prfSaltBase64 = uint8ToBase64(protection.prfSalt);
+            meta.hkdfSaltBase64 = uint8ToBase64(hkdfSalt);
+            meta.wrappedDekPrf = await wrapDekWithKek(rawDek, kekPrf);
+          }
+
+          if (hasPin) {
+            recordAuthTrace(`2/4 · Dérivation PBKDF2 (${PBKDF2_ITERATIONS.toLocaleString()} itérations)...`, attemptId);
+            const pinSalt = generateRandomBytes(16);
+            const kekPin = await deriveKekFromPin(cleanPin, pinSalt, PBKDF2_ITERATIONS);
+            meta.pinSaltBase64 = uint8ToBase64(pinSalt);
+            meta.wrappedDekPin = await wrapDekWithKek(rawDek, kekPin);
+          }
+
+          dek = await importDekFromRaw(rawDek, false);
+        } finally {
+          rawDek.fill(0);
+        }
+
+        recordAuthTrace('3/4 · Sauvegarde chiffrée du coffre dans localStorage...', attemptId);
+        saveVaultLockMeta(meta);
+        setVaultLockMeta(meta);
+        await saveEncryptedByobConfig(cleanByob, dek);
+
+        resetPinBackoff();
+        activeDekRef.current = dek;
+        setSavedByobConfig(cleanByob);
+        setHasSavedVault(true);
+        setIsVaultUnlocked(true);
+        setLegacyPlaintextConfig(null);
+        setLegacyV2VaultDetected(false);
+        persistedDek = dek;
+        return dek;
+      };
+
+      // Run signInWithGoogle BEFORE PBKDF2 600k iterations in popup mode so transient browser
+      // user-gesture activation is preserved and signInWithPopup() is not blocked.
+      recordAuthTrace('1/4 · Demande d’authentification Google OAuth...', attemptId);
       const googleRes = await signInWithGoogle(
         cleanByob,
         {
@@ -2844,7 +2869,10 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           method: options?.method,
           attemptId,
           signal,
-          language
+          language,
+          onBeforeRedirect: async () => {
+            await persistProtectedVault();
+          }
         }
       );
 
@@ -2852,7 +2880,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return {
           success: false,
           cancelled: true,
-          vaultUnlocked: true
+          vaultUnlocked: Boolean(persistedDek)
         };
       }
 
@@ -2860,7 +2888,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return {
           success: false,
           redirecting: true,
-          vaultUnlocked: true,
+          vaultUnlocked: Boolean(persistedDek),
           error: googleRes.error
         };
       }
@@ -2869,7 +2897,7 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         finishAuthAttempt(attemptId);
         return {
           success: false,
-          vaultUnlocked: true,
+          vaultUnlocked: Boolean(persistedDek),
           needsGoogleAuth: true,
           error:
             googleRes.error ||
@@ -2877,6 +2905,11 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
       }
 
+      if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
+        return { success: false, cancelled: true };
+      }
+
+      const dek = await persistProtectedVault();
       const syncRes = await completeByobSetupWithUser(cleanByob, googleRes.user, shouldReset, dek);
       finishAuthAttempt(attemptId);
       return {
@@ -2981,11 +3014,6 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               }
             ]
           : [];
-      if (hasConfigChanged) {
-        recordAuthTrace('1/3 · Mise à jour de la config BYOB chiffrée...', attemptId);
-        await saveEncryptedByobConfig(targetByob, dek);
-        setSavedByobConfig(targetByob);
-      }
 
       if (signal.aborted || !isCurrentAuthAttempt(attemptId)) {
         return { success: false, cancelled: true, vaultUnlocked: true };
@@ -3043,7 +3071,13 @@ export const BudgetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           method: options?.method,
           attemptId,
           signal,
-          language
+          language,
+          onBeforeRedirect: async () => {
+            if (hasConfigChanged) {
+              await saveEncryptedByobConfig(targetByob, dek);
+              setSavedByobConfig(targetByob);
+            }
+          }
         }
       );
 
